@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from fractions import Fraction
 from math import prod
@@ -80,7 +81,9 @@ def _most_likely_observables(dem, edges, check_matrix, observables):
     ):
         return observables
 
-    candidates = defaultdict(lambda: defaultdict(list))
+    candidates: dict[frozenset[int], dict[frozenset[int], list[float]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
     for instruction in dem.flattened():
         if instruction.type != "error":
             continue
@@ -94,6 +97,7 @@ def _most_likely_observables(dem, edges, check_matrix, observables):
                 else:
                     logicals.add(target.val)
             parts.append((frozenset(detectors), frozenset(logicals)))
+        occurrences: Iterable[tuple[tuple[frozenset[int], frozenset[int]], int]]
         if len(parts) == 1:
             occurrences = [(parts[0], 1)]
         elif edges:

@@ -1,4 +1,12 @@
-# SPDX-License-Identifier: Apache-2.0
+# (C) Copyright IBM 2026
+#
+# This code is licensed under the Apache License, Version 2.0. You may
+# obtain a copy of this license in the LICENSE.txt file in the root directory
+# of this source tree or at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# Any modifications or derivative works of this code must retain this
+# copyright notice, and modified files need to carry a notice indicating
+# that they have been altered from the originals.
 
 import numpy as np
 import pytest
@@ -22,6 +30,7 @@ def _by_support(matrices):
 
 @pytest.mark.parametrize("mode", [None, True, False])
 def test_colliding_labels_use_higher_prior_in_either_order(mode):
+    """Both instruction orders select the higher-prior label with the released column and prior."""
     terms = ["error(0.3) D0", "error(0.1) D0 L0"]
     for order in (terms, terms[::-1]):
         dem = stim.DetectorErrorModel("\n".join(order))
@@ -32,6 +41,7 @@ def test_colliding_labels_use_higher_prior_in_either_order(mode):
 
 
 def test_undecomposed_hyperedge_uses_higher_prior():
+    """An undecomposed hyperedge retains the higher-prior observable set."""
     terms = ["error(0.125) D0 D1 D2 L0 L2", "error(0.0625) D0 D1 D2"]
     for order in (terms, terms[::-1]):
         m = CheckMatrices.from_dem(stim.DetectorErrorModel("\n".join(order)))
@@ -48,12 +58,14 @@ def test_undecomposed_hyperedge_uses_higher_prior():
     ],
 )
 def test_ties_and_repeated_labels(terms, expected):
+    """Repeated labels combine by odd parity and exact ties use lexicographic order."""
     for order in (terms, terms[::-1]):
         m = CheckMatrices.from_dem(stim.DetectorErrorModel("\n".join(order)))
         assert _by_support(m)[(0,)][0] == expected
 
 
 def test_labels_inside_decomposed_faults():
+    """Conflicting component labels are resolved while edge priors retain their values."""
     terms = ["error(0.3) D0 ^ D1", "error(0.1) D0 L0 ^ D2"]
     for order in (terms, terms[::-1]):
         result = CheckMatrices.from_dem(stim.DetectorErrorModel("\n".join(order)))
@@ -72,6 +84,7 @@ def test_labels_inside_decomposed_faults():
     ],
 )
 def test_filtered_color_memory_collisions(decompose, expected):
+    """The stored color-memory circuit selects the expected labels on conflicting supports."""
     circuit = get_test_circuit(
         circuit="superdense_color_code_memory_Z", distance=3, rounds=3, error_rate=0.001
     )
@@ -90,6 +103,7 @@ def _same_sparse(actual, expected):
 
 @pytest.mark.parametrize("mode", [None, True, False])
 def test_single_collision_preserves_edge_priors_and_column_layout(mode):
+    """Resolving one conflict preserves the released detector columns and their priors."""
     dem = stim.DetectorErrorModel("""
         error(0.23) D0 D1 ^ D2 D3
         error(0.12) D0 D2 ^ D1 D3
@@ -110,6 +124,7 @@ def test_single_collision_preserves_edge_priors_and_column_layout(mode):
 
 @pytest.mark.parametrize("decompose", [False, True])
 def test_collision_free_surface_code_matches_released_matrices(decompose):
+    """A collision-free surface memory retains the released sparse matrices and priors."""
     circuit = stim.Circuit.generated(
         "surface_code:rotated_memory_x",
         distance=3,
@@ -135,3 +150,20 @@ def test_collision_free_surface_code_matches_released_matrices(decompose):
     _same_sparse(result.check_matrix, h)
     _same_sparse(result.observables_matrix, obs)
     np.testing.assert_array_equal(result.error_priors, priors)
+
+
+@pytest.mark.parametrize(
+    "terms, support, expected",
+    [
+        (["error[a)b ^ L2](0.3) D1 D0 L0", "error(0.1) D0 D1"], (0, 1), (0,)),
+        (["error(0.3) L0", "error(0.1)"], (), (0,)),
+    ],
+)
+def test_reordered_and_empty_supports_retain_the_higher_prior_label(
+    terms, support, expected
+):
+    """Tag text, detector order, and empty supports preserve the winning logical label."""
+    for order in (terms, terms[::-1]):
+        dem = stim.DetectorErrorModel("\n".join(order))
+        result = CheckMatrices.from_dem(dem, prune_decided_errors=False)
+        assert _by_support(result)[support][0] == expected

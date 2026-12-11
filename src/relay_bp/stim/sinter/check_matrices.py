@@ -10,13 +10,18 @@
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
+from fractions import Fraction
+from math import prod
 
 from scipy.sparse import csc_matrix
 import numpy as np
+import stim
 
 # We use belief matchings utilities to extract the decoding matrices
-from beliefmatching import detector_error_model_to_check_matrices
+from beliefmatching import detector_error_model_to_check_matrices, iter_set_xor
 
 # Priors in [1/2 - MAX_PRIOR_MARGIN, 1/2] are clamped to 1/2 - MAX_PRIOR_MARGIN, so that every
 # log prior ratio has a sign.
@@ -68,6 +73,126 @@ def clamp_priors(priors: np.ndarray, margin: float = MAX_PRIOR_MARGIN) -> np.nda
     return priors
 
 
+def _distinct_error_terms_fit(
+    flattened: stim.DetectorErrorModel, edges: bool, num_columns: int
+) -> bool:
+    """Check whether distinct target strings fit one per output column.
+
+    Args:
+        flattened: Flattened Stim detector error model.
+        edges: Whether each separated component is an output edge.
+        num_columns: Number of detector-support columns in the output.
+
+    Returns:
+        True if the target strings establish one logical label per support.
+    """
+    signatures: set[str] = set()
+    errors_seen = 0
+    for line in str(flattened.without_tags()).splitlines():
+        if not line.startswith("error("):
+            continue
+        errors_seen += 1
+        targets = line.partition(")")[2].strip()
+        if edges and "^" in targets:
+            signatures.update(part.strip() for part in targets.split("^"))
+        else:
+            signatures.add(targets)
+        if len(signatures) > num_columns:
+            return False
+    # Different spellings of the same term can only overcount the labelled supports.
+    return errors_seen == flattened.num_errors and len(signatures) == num_columns
+
+
+def _most_likely_observables(
+    dem: stim.DetectorErrorModel,
+    edges: bool,
+    check_matrix: csc_matrix,
+    observables: csc_matrix,
+) -> csc_matrix:
+    """Resolve conflicting logical labels on detector-support columns.
+
+    Args:
+        dem: Source detector error model.
+        edges: Whether columns represent separated edges instead of whole faults.
+        check_matrix: Detector supports in column order.
+        observables: Logical labels in the same column order.
+
+    Returns:
+        The observable matrix with the most likely label for each conflicting column.
+    """
+    if observables.shape[0] == 0 or (
+        not edges and check_matrix.shape[1] == dem.num_errors
+    ):
+        return observables
+
+    flattened = dem.flattened()
+    if _distinct_error_terms_fit(flattened, edges, check_matrix.shape[1]):
+        return observables
+
+    candidates: dict[frozenset[int], dict[frozenset[int], list[float]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for instruction in flattened:
+        if instruction.type != "error":
+            continue
+        p = instruction.args_copy()[0]
+        parts = []
+        for group in instruction.target_groups() or ((),):
+            detectors, logicals = set(), set()
+            for target in group:
+                if target.is_relative_detector_id():
+                    detectors.add(target.val)
+                else:
+                    logicals.add(target.val)
+            parts.append((frozenset(detectors), frozenset(logicals)))
+        occurrences: Iterable[tuple[tuple[frozenset[int], frozenset[int]], int]]
+        if len(parts) == 1:
+            occurrences = [(parts[0], 1)]
+        elif edges:
+            # Components of one fault fire together. Count the parity of each label.
+            occurrences = Counter(parts).items()
+        else:
+            detectors, logicals = zip(*parts)
+            occurrences = [((iter_set_xor(detectors), iter_set_xor(logicals)), 1)]
+        for (support, label), multiplicity in occurrences:
+            if not edges or len(support) <= 2:
+                candidates[support][label].append(p if multiplicity % 2 else 0.0)
+
+    def odd_probability(priors: list[float]) -> float | Fraction:
+        """Return the probability that an odd number of mechanisms fire.
+
+        Args:
+            priors: Independent mechanism probabilities for one logical label.
+
+        Returns:
+            The odd-parity probability for the label.
+        """
+        if len(priors) == 1:
+            return priors[0]
+        # Exact on the supplied binary floats, including ties and very small priors.
+        return (1 - prod(1 - 2 * Fraction(p) for p in priors)) / 2
+
+    winners = {
+        support: min(
+            labels, key=lambda label: (-odd_probability(labels[label]), sorted(label))
+        )
+        for support, labels in candidates.items()
+        if len(labels) > 1
+    }
+    if not winners:
+        return observables
+
+    result = observables.tolil()
+    for i in range(check_matrix.shape[1]):
+        start, end = check_matrix.indptr[i : i + 2]
+        support = frozenset(check_matrix.indices[start:end])
+        if support in winners:
+            result[:, i] = 0
+            for logical in winners[support]:
+                result[logical, i] = 1
+    return result.tocsc()
+
+
 @dataclass
 class CheckMatrices:
     check_matrix: csc_matrix
@@ -85,6 +210,10 @@ class CheckMatrices:
         threshold: float = 0.0,
     ) -> CheckMatrices:
         """Get decoding check matrices from dem.
+
+        If a detector column has conflicting logical effects, use the label with
+        the largest odd-parity prior. Exact ties use lexicographic order of the
+        sorted observable indices, with the empty label first.
 
         Args:
             dem: Detector error model to extract matrices from.
@@ -122,6 +251,9 @@ class CheckMatrices:
             check_matrix = dem_matrices.check_matrix
             error_priors = dem_matrices.priors
 
+        observables_matrix = _most_likely_observables(
+            dem, decomposed_hyperedges, check_matrix, observables_matrix
+        )
         check_matrices = cls(
             check_matrix=check_matrix,
             observables_matrix=observables_matrix,
